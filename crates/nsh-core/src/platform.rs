@@ -30,6 +30,11 @@ pub const CONTEXT_MENU_COMPONENT: &str = "nsh/context-menu";
 /// navigation controllers of the stacks the view places before it).
 pub const SPLIT_VIEW_COMPONENT: &str = "nsh/split-view";
 
+/// The native component of `nsh/mobile`'s `TabView`, which the iOS backend
+/// makes itself (a `UITabBarController` whose tabs are the navigation
+/// controllers of the stacks the view places before it).
+pub const TAB_VIEW_COMPONENT: &str = "nsh/tab-view";
+
 /// Whether native component `name` is NSH's own: names under `nsh/` are, and
 /// an embedding app's registration of one is refused, so it can never
 /// replace what NSH's exports render.

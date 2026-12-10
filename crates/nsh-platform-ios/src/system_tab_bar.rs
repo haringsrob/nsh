@@ -221,12 +221,12 @@ fn lays_out_items_again(last: (f64, f64), size: (f64, f64)) -> bool {
 
 /// Drawn SVG icons by markup and display scale (its bits); `None` for
 /// markup that could not be drawn.
-type SvgIcons = HashMap<(String, u64), Option<Retained<UIImage>>>;
+pub(crate) type SvgIcons = HashMap<(String, u64), Option<Retained<UIImage>>>;
 
 /// One tab as the app gave it (`TabBarItem`:
 /// `{ title, icon, svg, selectedIcon, selectedSvg, badge }`).
 #[derive(Debug, Default, PartialEq)]
-struct Tab {
+pub(crate) struct Tab {
     title: String,
     /// An SF Symbol's name, empty for none.
     icon: String,
@@ -241,7 +241,7 @@ struct Tab {
 }
 
 /// The tabs of an `items` prop. Missing or non-string fields are treated as absent.
-fn parse_items(items: &[JsonValue]) -> Vec<Tab> {
+pub(crate) fn parse_items(items: &[JsonValue]) -> Vec<Tab> {
     let text = |item: &JsonValue, key: &str| {
         item.get(key)
             .and_then(|v| v.as_str())
@@ -284,7 +284,7 @@ fn symbol_image(name: &str) -> Option<Retained<UIImage>> {
 
 /// The `tint` prop: the theme's `primary` as the core's hex (`None`: the
 /// system's).
-fn parse_tint(value: Option<&JsonValue>) -> Option<nsh_core::Color> {
+pub(crate) fn parse_tint(value: Option<&JsonValue>) -> Option<nsh_core::Color> {
     let hex = value?.as_str()?;
     nsh_core::Hsla::parse_hex(hex)
         .ok()
@@ -293,7 +293,7 @@ fn parse_tint(value: Option<&JsonValue>) -> Option<nsh_core::Color> {
 
 /// Which of a tab's images an SVG drawn in the background fills in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Slot {
+pub(crate) enum Slot {
     /// `image`.
     Normal,
     /// `selectedImage`.
@@ -342,6 +342,126 @@ fn show(bar: &UITabBar, items: &[Retained<UITabBarItem>], selected: usize) {
     bar.setNeedsLayout();
     // An index past the tabs selects none.
     bar.setSelectedItem(items.get(selected).map(|item| &**item));
+}
+
+/// SVG icons still to draw: tab, image and markup.
+pub(crate) type PendingSvgs = Vec<(usize, Slot, String)>;
+
+/// SVG icons drawn in the background: tab, image, markup and the image
+/// (`None`: it could not be drawn).
+pub(crate) type DrawnSvgs = Vec<(usize, Slot, String, Option<Retained<UIImage>>)>;
+
+/// The items of `tabs` at display `scale`, with the drawn SVG icons they
+/// use (from `cached`, the previous list's) and the SVGs still to draw
+/// ([`draw_svgs`]), their symbols standing in meanwhile.
+pub(crate) fn make_items(
+    mtm: MainThreadMarker,
+    tabs: Vec<Tab>,
+    scale: f64,
+    cached: &SvgIcons,
+) -> (Vec<Retained<UITabBarItem>>, SvgIcons, PendingSvgs) {
+    let mut drawn = HashMap::new();
+    let mut pending = Vec::new();
+    let items = tabs
+        .into_iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            let Tab {
+                title,
+                icon,
+                svg,
+                selected_icon,
+                selected_svg,
+                badge,
+            } = tab;
+            let image = tab_image(
+                &icon,
+                svg,
+                scale,
+                (index, Slot::Normal),
+                cached,
+                &mut drawn,
+                &mut pending,
+            );
+            // None: UIKit shows `image` for the selected state too, also
+            // while a selected SVG with no named fallback is being drawn.
+            let selected_image = tab_image(
+                &selected_icon,
+                selected_svg,
+                scale,
+                (index, Slot::Selected),
+                cached,
+                &mut drawn,
+                &mut pending,
+            );
+            let item = UITabBarItem::initWithTitle_image_tag(
+                UITabBarItem::alloc(mtm),
+                Some(&NSString::from_str(&title)),
+                image.as_deref(),
+                index as isize,
+            );
+            // Drawn as a template, tinted as `image` is.
+            if let Some(selected_image) = selected_image {
+                item.setSelectedImage(Some(&selected_image));
+            }
+            // The system's badge, in its color; VoiceOver says it with
+            // the tab. An empty text is a small dot.
+            match badge.as_deref() {
+                Some("") => set_dot_badge(&item),
+                Some(badge) => item.setBadgeValue(Some(&NSString::from_str(badge))),
+                None => {}
+            }
+            item
+        })
+        .collect();
+    (items, drawn, pending)
+}
+
+/// Draws the `pending` SVGs of [`make_items`] off the main thread, then
+/// hands them to `done` on it.
+pub(crate) fn draw_svgs(
+    pending: PendingSvgs,
+    scale: f64,
+    done: impl FnOnce(MainThreadMarker, DrawnSvgs) + Send + 'static,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+        DispatchQueueGlobalPriority::Default,
+    ))
+    .exec_async(move || {
+        let images: DrawnSvgs = pending
+            .into_iter()
+            .map(|(index, slot, svg)| {
+                let image = svg_image(&svg, scale);
+                (index, slot, svg, image)
+            })
+            .collect();
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("the main queue");
+            done(mtm, images);
+        });
+    });
+}
+
+/// Puts the SVG icons [`draw_svgs`] drew on `items` (the list they were
+/// drawn for) and keeps them in `cache`.
+pub(crate) fn put_drawn(
+    items: &[Retained<UITabBarItem>],
+    cache: &mut SvgIcons,
+    scale: f64,
+    images: DrawnSvgs,
+) {
+    for (index, slot, svg, image) in images {
+        if let (Some(image), Some(item)) = (image.as_deref(), items.get(index)) {
+            match slot {
+                Slot::Normal => item.setImage(Some(image)),
+                Slot::Selected => item.setSelectedImage(Some(image)),
+            }
+        }
+        cache.insert((svg, scale.to_bits()), image);
+    }
 }
 
 struct DelegateIvars {
@@ -420,105 +540,27 @@ impl SystemTabBar {
         let generation = ivars.icon_generation.get().wrapping_add(1);
         ivars.icon_generation.set(generation);
         let scale = self.display_scale();
-        let mut cached = ivars.svg_icons.take();
-        let mut drawn = HashMap::new();
-        let mut pending = Vec::new();
-        let items: Vec<_> = tabs
-            .into_iter()
-            .enumerate()
-            .map(|(index, tab)| {
-                let Tab {
-                    title,
-                    icon,
-                    svg,
-                    selected_icon,
-                    selected_svg,
-                    badge,
-                } = tab;
-                let image = tab_image(
-                    &icon,
-                    svg,
-                    scale,
-                    (index, Slot::Normal),
-                    &cached,
-                    &mut drawn,
-                    &mut pending,
-                );
-                // None: UIKit shows `image` for the selected state too, also
-                // while a selected SVG with no named fallback is being drawn.
-                let selected_image = tab_image(
-                    &selected_icon,
-                    selected_svg,
-                    scale,
-                    (index, Slot::Selected),
-                    &cached,
-                    &mut drawn,
-                    &mut pending,
-                );
-                let item = UITabBarItem::initWithTitle_image_tag(
-                    UITabBarItem::alloc(self.mtm),
-                    Some(&NSString::from_str(&title)),
-                    image.as_deref(),
-                    index as isize,
-                );
-                // Drawn as a template, tinted as `image` is.
-                if let Some(selected_image) = selected_image {
-                    item.setSelectedImage(Some(&selected_image));
-                }
-                // The system's badge, in its color; VoiceOver says it with
-                // the tab. An empty text is a small dot.
-                match badge.as_deref() {
-                    Some("") => set_dot_badge(&item),
-                    Some(badge) => item.setBadgeValue(Some(&NSString::from_str(badge))),
-                    None => {}
-                }
-                item
-            })
-            .collect();
-        // Only the current tabs' icons are kept.
-        cached.clear();
+        let cached = ivars.svg_icons.take();
+        let (items, drawn, pending) = make_items(self.mtm, tabs, scale, &cached);
         ivars.svg_icons.replace(drawn);
         *self.items.borrow_mut() = items;
         let items = self.items.borrow();
         show(&self.bar, &items, ivars.selected.get());
         drop(items);
-        if pending.is_empty() {
-            return;
-        }
-
         let bar = MainThreadBound::new(Weak::new(&*self.bar), self.mtm);
-        DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
-            DispatchQueueGlobalPriority::Default,
-        ))
-        .exec_async(move || {
-            let images: Vec<_> = pending
-                .into_iter()
-                .map(|(index, slot, svg)| {
-                    let image = svg_image(&svg, scale);
-                    (index, slot, svg, image)
-                })
-                .collect();
-            DispatchQueue::main().exec_async(move || {
-                let mtm = MainThreadMarker::new().expect("the main queue");
-                let Some(bar) = bar.into_inner(mtm).load() else {
-                    return;
-                };
-                let ivars = bar.ivars();
-                if ivars.icon_generation.get() != generation {
-                    return;
-                }
-                let items = ivars.items.borrow();
-                let mut cache = ivars.svg_icons.borrow_mut();
-                for (index, slot, svg, image) in images {
-                    if let Some(image) = image.as_deref() {
-                        match slot {
-                            Slot::Normal => items[index].setImage(Some(image)),
-                            Slot::Selected => items[index].setSelectedImage(Some(image)),
-                        }
-                    }
-                    cache.insert((svg, scale.to_bits()), image);
-                }
-            });
+        draw_svgs(pending, scale, move |mtm, images| {
+            let Some(bar) = bar.into_inner(mtm).load() else {
+                return;
+            };
+            let ivars = bar.ivars();
+            if ivars.icon_generation.get() == generation {
+                put_drawn(
+                    &ivars.items.borrow(),
+                    &mut ivars.svg_icons.borrow_mut(),
+                    scale,
+                    images,
+                );
+            }
         });
     }
 

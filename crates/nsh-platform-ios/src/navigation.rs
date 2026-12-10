@@ -2069,7 +2069,9 @@ pub(crate) struct StackHost {
     contained: bool,
     /// The `SplitView` (its native component's node) whose column this
     /// stack is: the split holds its navigation controller, and while it
-    /// is collapsed its pages are in the split's compact stack.
+    /// is collapsed its pages are in the split's compact stack. Or the
+    /// `TabView` whose tab it is, which holds its navigation controller
+    /// as its tab.
     pub(crate) split: Option<NodeId>,
 }
 
@@ -2320,6 +2322,10 @@ fn hides_bar(nav: &UINavigationController) -> bool {
 /// `sync_bottom_bar` for a stack that did not move. The app owns its
 /// independent `hidden` prop throughout both paths.
 fn update_bottom_bar(nav: &UINavigationController, update: BottomBarUpdate) {
+    // A tab of a `TabView`: its tab bar controller moves its own bar.
+    if nav.tabBarController().is_some() {
+        return;
+    }
     let Some(view) = nav.view() else {
         return;
     };

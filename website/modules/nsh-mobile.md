@@ -11,6 +11,7 @@ order: 12.2
 | API | What it is | Platforms |
 |---|---|---|
 | `TabBar` | The system's tab bar | iOS, Android |
+| [`TabView`](#tabview) | Tabs of navigation stacks under the system's tab bar | iOS, Android |
 | [`Haptics`](#haptics) | The device's haptic feedback | iOS, Android |
 | [`AppSettings`](#appsettings) | The app's page in the system's settings | iOS, Android |
 | [`InputAccessoryView`](#inputaccessoryview) | A bar over the keyboard | iOS |
@@ -26,12 +27,13 @@ import {
   InputAccessoryView,
   isAvailable,
   TabBar,
+  TabView,
 } from "nsh/mobile";
-import type { TabBarItem, TabBarProps } from "nsh/mobile";
+import type { TabBarItem, TabBarProps, TabViewProps } from "nsh/mobile";
 ```
 
 ```rust tabs
-use nsh_core::mobile::{TabBarItem, tab_bar};
+use nsh_core::mobile::{TabBarItem, tab_bar, tab_view};
 ```
 
 ## Scope
@@ -225,6 +227,69 @@ The bar keeps the drawn SVG icons while the tabs change, so a new badge or title
 - **Desktops (macOS, Windows, Linux, GPUI) and the web**: the sections show with [Tabs](../elements/tabs.md), in the app's
   look. `TabBar` takes no room there, so one layout holds both, picked by `platform.os`
   ([`nsh`'s device API](./nsh.md#device)).
+
+## TabView
+
+`TabView` holds your app's tabs: one `NavStack` per tab, under the system's tab bar. You give the tabs (`items`, as
+`TabBar`'s), the selected one (`selectedIndex`) and a function that renders each tab (`renderTab`). Every tab stays
+rendered, so each keeps its pages while another shows.
+
+```tsx tabs
+import { signal } from "nsh";
+import { createNavStack, NavPage, NavStack } from "nsh/base";
+import { TabView } from "nsh/mobile";
+
+const inbox = createNavStack(["inbox"]);
+const search = createNavStack(["search"]);
+const selected = signal(0);
+
+<TabView
+  items={[{ title: "Inbox", icon: "tray" }, { title: "Search", icon: "magnifyingglass" }]}
+  selectedIndex={selected()}
+  onChange={({ index }) => selected.set(index)}
+  renderTab={(index) =>
+    index === 0
+      ? <NavStack state={inbox}>{() => <NavPage title="Inbox">…</NavPage>}</NavStack>
+      : <NavStack state={search}>{() => <NavPage title="Search">…</NavPage>}</NavStack>}
+/>
+```
+
+```rust tabs
+let selected = signal(0_u32);
+tab_view()
+    .items(vec![TabBarItem::new("Inbox").icon("tray"), TabBarItem::new("Search").icon("magnifyingglass")])
+    .selected_index(selected)
+    .on_change(move |index: &u32| selected.set(*index))
+    .render_tab(|index: &u32| match index {
+        0 => nav_stack().child(nav_page().title("Inbox")).into_element(),
+        _ => nav_stack().child(nav_page().title("Search")).into_element(),
+    })
+```
+
+### Props
+
+| Prop | Rust | Description |
+|---|---|---|
+| `items` | `.items(..)` | The tabs, in order ([TabBarItem](#tabbaritem)). |
+| `selectedIndex` | `.selected_index(..)` | The selected tab (default 0). The app owns it and sets it in `onChange`. |
+| `barHidden` | `.bar_hidden(..)` | The bar out of sight (default false), the tabs kept: for a window wide enough for your own navigation, such as a sidebar. |
+| `renderTab` | `.render_tab(\|index: &u32\| ..)` | Renders tab `index`: a `NavStack`. |
+
+### Events
+
+| Event | Rust | Description |
+|---|---|---|
+| `onChange` | `.on_change(\|index: &u32\| ..)` | The user chose a tab: `{ index }`. The view shows it at once; set `selectedIndex`. |
+
+### Platform notes
+
+- **iOS and Mac Catalyst**: a `UITabBarController` whose tabs are the stacks' navigation controllers. The system
+  places the bar: along the bottom, or in the side bar of a device that keeps one, such as the iPhone Duo's, beside
+  the header's buttons. A page pushed with `hidesBottomBarWhenPushed` hides it, and choosing the selected tab again goes
+  back to the tab's first page, as in any iOS app. Use `TabView` rather than `TabBar` when the system should place
+  the bar.
+- **Android**: the selected tab over a [TabBar](#tabbar).
+- **Desktops and the web**: the selected tab alone; `TabBar` takes no room there, so show your own navigation.
 
 ## InputAccessoryView
 

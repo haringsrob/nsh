@@ -51,6 +51,7 @@ mod slider;
 mod split_view;
 mod submenu;
 mod switch;
+mod tab_view;
 mod tabs;
 #[cfg(feature = "term")]
 mod term;

@@ -73,6 +73,7 @@ mod split_view;
 mod storage;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod system;
+mod tab_view;
 mod test_ui;
 mod theme;
 mod url_scheme;

@@ -914,6 +914,9 @@ pub(crate) struct Mounter {
     /// `SplitView`s' splits, by their native component's node
     /// ([`crate::split`]).
     splits: rustc_hash::FxHashMap<NodeId, crate::split::SplitHost>,
+    /// `TabView`s' tab bar controllers, by their native component's node
+    /// ([`crate::tab_view`]).
+    tab_views: rustc_hash::FxHashMap<NodeId, crate::tab_view::TabHost>,
     /// The app's address given to the system ([`crate::SurfaceOptions::handoff`]):
     /// `None` while the app has not opted in.
     handoff: Option<nsh_platform_apple::handoff::Activity>,
@@ -1024,6 +1027,7 @@ impl Mounter {
             areas: Vec::new(),
             fps: None,
             splits: Default::default(),
+            tab_views: Default::default(),
             handoff: None,
             mtm,
         }
@@ -1578,6 +1582,7 @@ impl Mounter {
                 self.tree_changed = true;
                 self.sticky.remove(&id);
                 self.split_deleted(id);
+                self.tab_view_deleted(id);
                 // A removal animation it was running ends with it: its end
                 // must not find the id, which a new view may take.
                 self.disappearing.remove(&id);
@@ -2223,6 +2228,21 @@ impl Mounter {
                 }
                 self.splits.insert(id, split);
             }
+            MountItem::Component { id, name }
+                if &*name == nsh_core::platform::TAB_VIEW_COMPONENT =>
+            {
+                // NSH's own tab bar controller: the mounter keeps it, as it
+                // does splits.
+                let tabs = crate::tab_view::TabHost::new(self.mtm, id, self.shared.clone());
+                if let Some(Slot {
+                    native: Native::Component(host),
+                    ..
+                }) = self.slot_mut(id)
+                {
+                    host.attach(Box::new(SplitHolder(tabs.holder.clone())));
+                }
+                self.tab_views.insert(id, tabs);
+            }
             MountItem::Component { id, name } => {
                 let made = self.components.make(&name, id, &self.control);
                 if let (
@@ -2252,6 +2272,13 @@ impl Mounter {
                 {
                     host.bound.slots = names;
                     host.forget();
+                }
+            }
+            MountItem::ComponentProps { id, props } if self.tab_views.contains_key(&id) => {
+                if let Some(tabs) = self.tab_views.get_mut(&id) {
+                    for (name, value) in &props {
+                        tabs.set_prop(name, value.as_ref());
+                    }
                 }
             }
             MountItem::ComponentProps { id, props } if self.splits.contains_key(&id) => {
@@ -4580,6 +4607,11 @@ impl Mounter {
         for id in splits {
             self.sync_split(id);
         }
+        // Tab views adopt their tabs' stacks, as splits do their columns.
+        let tab_views: Vec<NodeId> = self.tab_views.keys().copied().collect();
+        for id in tab_views {
+            self.sync_tab_view(id);
+        }
         let mut stacks = std::mem::take(&mut self.dirty_stacks);
         // A collapsed split's column shows in the split's compact stack.
         for id in &mut stacks {
@@ -5267,23 +5299,29 @@ impl Mounter {
     /// `split_view.rs` renders them so), each its wrapper's first stack.
     fn split_column_stacks(&self, id: NodeId, triple: bool) -> [Option<NodeId>; 3] {
         let mut columns = [None; 3];
+        let order: &[usize] = if triple { &[0, 1, 2] } else { &[0, 2] };
+        for (stack, &column) in self.wrapper_stacks(id).into_iter().zip(order) {
+            columns[column] = stack;
+        }
+        columns
+    }
+
+    /// The first stack of each wrapper before component `id`'s container
+    /// (a `SplitView`'s columns, a `TabView`'s tabs), in order.
+    fn wrapper_stacks(&self, id: NodeId) -> Vec<Option<NodeId>> {
         let Some(container) = self.slot(id).map(|s| s.native.view().retain()) else {
-            return columns;
+            return Vec::new();
         };
         let Some(parent) = container.superview() else {
-            return columns;
+            return Vec::new();
         };
-        let wrappers: Vec<Retained<UIView>> = parent
+        parent
             .subviews()
             .iter()
             .take_while(|v| !std::ptr::eq::<UIView>(&**v, &*container))
             .filter(|v| v.tag() > 0 && self.slot(v.tag() as NodeId).is_some())
-            .collect();
-        let order: &[usize] = if triple { &[0, 1, 2] } else { &[0, 2] };
-        for (wrapper, &column) in wrappers.iter().zip(order) {
-            columns[column] = self.first_stack(wrapper);
-        }
-        columns
+            .map(|wrapper| self.first_stack(&wrapper))
+            .collect()
     }
 
     /// The first stack in `view`, breadth first.
@@ -5728,6 +5766,86 @@ impl Mounter {
         nav.viewControllers().count() > 1
             && nav.transitionCoordinator().is_none()
             && allowed.unwrap_or(true)
+    }
+
+    // --- Tab views (`crate::tab_view`) --------------------------------------
+
+    /// Brings tab view `id` up to date: its controller's parent, and its
+    /// tabs, each the navigation controller of the stack in its wrapper.
+    fn sync_tab_view(&mut self, id: NodeId) {
+        let Some(mut tabs) = self.tab_views.remove(&id) else {
+            return;
+        };
+        tabs.contain();
+        let wanted = self.wrapper_stacks(id);
+        if wanted != tabs.tabs {
+            // Stacks that leave take their navigation controllers back once
+            // the controller let them go; their pages go back to them.
+            let leaving: Vec<NodeId> = tabs
+                .tabs
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|old| !wanted.contains(&Some(*old)))
+                .collect();
+            let controllers = wanted
+                .iter()
+                .map(|stack| match stack.and_then(|stack| self.slot_mut(stack)) {
+                    Some(Slot {
+                        native: Native::Stack(stack),
+                        ..
+                    }) => {
+                        stack.join_split(id);
+                        Retained::into_super(stack.nav.clone().into_super())
+                    }
+                    _ => tabs.empty_tab(),
+                })
+                .collect();
+            tabs.show_tabs(wanted.clone(), controllers);
+            for old in leaving {
+                if let Some(Slot {
+                    native: Native::Stack(stack),
+                    ..
+                }) = self.slot_mut(old)
+                {
+                    stack.leave_split();
+                }
+                self.dirty_stacks.push(old);
+            }
+            self.dirty_stacks.extend(wanted.into_iter().flatten());
+        }
+        self.tab_views.insert(id, tabs);
+    }
+
+    /// The user chose tab `index` of tab view `id`.
+    pub(crate) fn tab_view_selected(&mut self, id: NodeId, index: usize) {
+        self.control.dispatch_event(
+            id,
+            EventKind::NativeEvent,
+            EventPayload::Native {
+                name: "change".into(),
+                data: (index as u64).into(),
+            },
+        );
+    }
+
+    /// Tab view `id` went: its stacks take their navigation controllers
+    /// back.
+    fn tab_view_deleted(&mut self, id: NodeId) {
+        let Some(mut tabs) = self.tab_views.remove(&id) else {
+            return;
+        };
+        tabs.release();
+        for &stack in tabs.tabs.iter().flatten() {
+            if let Some(Slot {
+                native: Native::Stack(host),
+                ..
+            }) = self.slot_mut(stack)
+            {
+                host.leave_split();
+            }
+            self.dirty_stacks.push(stack);
+        }
     }
 
     /// Node `id` was deleted: if it was a split's, the split lets its
@@ -7534,8 +7652,9 @@ fn disappear(
 
 /// The user asked for less motion: pages and dialogs come and go with
 /// UIKit's own motion, not through their `transitionShader`.
-/// What a split's native component shows: the view its controller's view
-/// fills ([`crate::split::SplitHost::holder`]).
+/// What a split's or a tab view's native component shows: the view its
+/// controller's view fills ([`crate::split::SplitHost::holder`],
+/// [`crate::tab_view::TabHost::holder`]).
 struct SplitHolder(Retained<UIView>);
 
 impl crate::component::NativeComponent for SplitHolder {

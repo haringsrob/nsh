@@ -5,7 +5,15 @@
 //! ([`crate::platform::Environment::tab_bar`]), it takes no room and shows
 //! nothing. Common controls belong to `nsh/base`, with one cross-platform
 //! API; the tab bar is here because it is the app's top-level navigation,
-//! not a form control. System-styled form controls are not part of the
+//! not a form control.
+//!
+//! [`TabView`] is the tab bar with the tabs' content: one navigation stack
+//! per tab, shown by the system's tab bar controller on iOS
+//! ([`TAB_VIEW_COMPONENT`], a `UITabBarController` the iOS backend makes
+//! itself), so the system places the bar (along the bottom, or in the side
+//! bar of a device that keeps one, such as the iPhone Duo's) and keeps each
+//! tab's pages. Elsewhere it shows the selected tab's content over a
+//! [`TabBar`]. System-styled form controls are not part of the
 //! runtime: an app that wants them adds them as an nshm.
 //!
 //! It also opens the app's own page in the system's settings
@@ -23,8 +31,10 @@
 
 use crate::{
     JsonValue,
-    element::{JsHost, JsIn, JsKind, JsOwned, JsValue, NativeEvent, PropError, TsTypes, native},
-    platform::TAB_BAR_COMPONENT,
+    element::{
+        JsHost, JsIn, JsKind, JsOwned, JsValue, NativeEvent, PropError, Renderer, TsTypes, native,
+    },
+    platform::{Os, TAB_BAR_COMPONENT, TAB_VIEW_COMPONENT},
     prelude::*,
 };
 
@@ -277,6 +287,135 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
     } else {
         bar.into_element()
     }
+}
+
+/// The props of [`TabView`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct TabViewProps {
+    /// The tabs, in order: one per tab `renderTab` renders.
+    #[prop(default)]
+    pub items: Prop<Vec<TabBarItem>>,
+    /// The selected tab, by index (default 0). The app owns it: the user's
+    /// choice is reported with `onChange`.
+    #[prop(default)]
+    pub selected_index: Prop<u32>,
+    /// The bar out of sight (default false), the tabs' content kept: for a
+    /// window wide enough for the app's own navigation (a sidebar).
+    #[prop(default)]
+    pub bar_hidden: Prop<bool>,
+    /// Renders tab `index`'s content: a `NavStack`, whose pages the tab
+    /// keeps while another tab shows.
+    pub render_tab: Prop<Option<Renderer<u32>>>,
+}
+
+/// The events of a [`TabView`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub enum TabViewEvent {
+    /// The user chose a tab: its index. The view shows it at once, as the
+    /// system's does; the app sets `selectedIndex`. Choosing the selected
+    /// tab again goes back to its stack's first page on iOS, as the
+    /// system's tab bar controller does.
+    #[args(index)]
+    Change(u32),
+}
+
+/// Tabs, each a `NavStack` of the app's (`renderTab`), with the system's tab
+/// bar (`items`, `selectedIndex`, `onChange`). On iOS a `UITabBarController`
+/// whose tabs are those stacks' navigation controllers: the system places
+/// the bar (along the bottom, or in the side bar of a device that keeps
+/// one, with the header's buttons) and hides it for a page pushed with
+/// `hidesBottomBarWhenPushed`. Elsewhere the selected tab's content over a
+/// [`TabBar`], which shows nothing on the desktops and the web. Every tab
+/// stays rendered, so each keeps its pages while another shows.
+#[component]
+pub fn TabView(props: TabViewProps, cx: Scope<TabViewEvent>) -> impl IntoElement {
+    let count = computed(move || props.items.with(Vec::len) as u32);
+    let indices = move || (0..count.get()).collect::<Vec<u32>>();
+    // A tab's content, filling its wrapper (a grid of one cell).
+    let content = move |index: u32| {
+        dynamic(move || {
+            props
+                .render_tab
+                .get()
+                .map(|r| r.render(index.to_string(), index))
+        })
+    };
+    let root = view()
+        .relative()
+        .overflow_hidden()
+        .min_w(px(0.0))
+        .min_h(px(0.0));
+    if os() == Os::Ios {
+        // The tab bar controller shows each tab's stack: these wrappers,
+        // before the native component in tab order, only lay the stacks
+        // out at the view's size (`crates/nsh-platform-ios/src/tab_view.rs`
+        // finds each tab's stack in them).
+        let items = props.items;
+        return root
+            .child(each(
+                indices,
+                |index: &u32| *index,
+                move |index, _| {
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .opacity(0.0)
+                        .pointer_events(PointerEvents::None)
+                        .grid()
+                        .grid_cols(1)
+                        .grid_rows(1)
+                        .child(content(index.get_untracked()))
+                },
+            ))
+            .child(
+                native(TAB_VIEW_COMPONENT)
+                    .absolute()
+                    .inset_0()
+                    .prop("items", move || items.with(|items| tabs_json(items)))
+                    .prop("selectedIndex", move || {
+                        JsonValue::from(props.selected_index.get())
+                    })
+                    .prop("hidden", move || JsonValue::Bool(props.bar_hidden.get()))
+                    .prop("tint", || {
+                        tokens()
+                            .color("primary")
+                            .map_or(JsonValue::Null, |primary| color(primary).to_hex().into())
+                    })
+                    .on_native_event(move |event: &NativeEvent| {
+                        if &*event.name == "change"
+                            && let Some(index) = event.data.as_u64()
+                        {
+                            cx.emit(TabViewEvent::Change(index as u32));
+                        }
+                    }),
+            )
+            .into_element();
+    }
+    let selected = props.selected_index;
+    root.flex_col()
+        .child(view().relative().flex_1().min_h(px(0.0)).child(each(
+            indices,
+            |index: &u32| *index,
+            move |index, _| {
+                let index = index.get_untracked();
+                view()
+                    .absolute()
+                    .inset_0()
+                    .style_when(move || selected.get() != index, |s| s.hidden())
+                    .grid()
+                    .grid_cols(1)
+                    .grid_rows(1)
+                    .child(content(index))
+            },
+        )))
+        .child(
+            tab_bar()
+                .items(props.items)
+                .selected_index(selected)
+                .hidden(props.bar_hidden)
+                .on_change(move |index: &u32| cx.emit(TabViewEvent::Change(*index))),
+        )
+        .into_element()
 }
 
 /// The tabs as the platforms read them:
