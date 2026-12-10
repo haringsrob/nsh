@@ -3087,8 +3087,11 @@ fn nsh_dependencies(c: &AppCrate) -> anyhow::Result<Vec<serde_json::Value>> {
 /// Replace Git declarations and patched registry declarations with Cargo's
 /// resolved checkout, keeping the repository URL for generated patches and
 /// the locked revision for [`check_checkout`].
+/// A Git declaration Cargo resolved to no package (an optional dependency
+/// no feature turns on) is not built, so it is left out: it says nothing of
+/// where the app takes nsh from.
 fn resolve_git_dependencies(
-    dependencies: &mut [serde_json::Value],
+    dependencies: &mut Vec<serde_json::Value>,
     metadata: &serde_json::Value,
     package: &str,
 ) -> anyhow::Result<()> {
@@ -3103,7 +3106,7 @@ fn resolve_git_dependencies(
         .as_array()
         .and_then(|nodes| nodes.iter().find(|node| node["id"] == app["id"]))
         .context("cargo metadata app dependencies")?;
-    for dep in dependencies {
+    for dep in dependencies.iter_mut() {
         // An edge's `name` is how the app's code names the dependency: its
         // rename, else the package's library name, which need not be the
         // package's (`nsh-platform-android`'s is `nsh`). The package the
@@ -3157,6 +3160,12 @@ fn resolve_git_dependencies(
             }
         }
     }
+    dependencies.retain(|dep| {
+        dep["path"].is_string()
+            || !dep["source"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("git+"))
+    });
     Ok(())
 }
 
@@ -9340,6 +9349,38 @@ mod tests {
             dependencies[0]["rev"],
             "0123456789abcdef0123456789abcdef01234567"
         );
+        assert_eq!(
+            dependencies[0]["path"],
+            "/cargo/git/checkouts/nsh/locked/crates/nsh-core"
+        );
+    }
+
+    /// An optional Git dependency no feature turns on (a desktop runner's
+    /// backend) is not resolved: it is left out, not taken for one from
+    /// crates.io beside the others from Git.
+    #[test]
+    fn git_resolution_leaves_out_optional_dependencies_no_feature_turns_on() {
+        let git = |name: &str| {
+            serde_json::json!({
+                "name": name, "req": "*",
+                "source": "git+https://example.com/nsh.git?branch=main"
+            })
+        };
+        let mut dependencies = vec![git("nsh-core"), git("nsh-platform-linux")];
+        let metadata = serde_json::json!({
+            "packages": [
+                {"name": "app-native", "id": "app"},
+                {"name": "nsh-core", "id": "core",
+                 "source": "git+https://example.com/nsh.git?branch=main#0123456789abcdef0123456789abcdef01234567",
+                 "manifest_path": "/cargo/git/checkouts/nsh/locked/crates/nsh-core/Cargo.toml"}
+            ],
+            "resolve": {"nodes": [
+                {"id": "app", "deps": [{"name": "nsh_core", "pkg": "core"}]}
+            ]}
+        });
+        super::resolve_git_dependencies(&mut dependencies, &metadata, "app-native").unwrap();
+        assert_eq!(dependencies.len(), 1);
+        assert_eq!(dependencies[0]["name"], "nsh-core");
         assert_eq!(
             dependencies[0]["path"],
             "/cargo/git/checkouts/nsh/locked/crates/nsh-core"
